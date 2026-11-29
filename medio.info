@@ -1,0 +1,126 @@
+import csv
+import mimetypes
+from pathlib import Path
+from urllib.parse import urlparse
+import requests
+from PIL import Image
+from mutagen import File as MutagenFile
+
+# Carpeta donde se guardarán los archivos y el reporte
+OUTPUT_DIR = Path("datos_multimedia")
+MEDIA_DIR = OUTPUT_DIR / "archivos"
+CSV_PATH = OUTPUT_DIR / "metadatos.csv"
+
+# Extensiones permitidas por categoría
+EXTENSIONES_VALIDAS = {
+    "imagen": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
+    "audio": {".mp3", ".wav", ".ogg", ".m4a", ".flac"},
+    "video": {".mp4", ".mov", ".avi", ".mkv", ".webm"},
+}
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; MediaCollector/1.0)"
+}
+
+
+def detectar_categoria(url: str, content_type: str | None) -> str | None:
+    """Determina si el recurso es imagen, audio o video."""
+    if content_type:
+        ct = content_type.split(";")[0].strip().lower()
+        if ct.startswith("image/"):
+            return "imagen"
+        if ct.startswith("audio/"):
+            return "audio"
+        if ct.startswith("video/"):
+            return "video"
+
+    ext = Path(urlparse(url).path).suffix.lower()
+    for categoria, extensiones in EXTENSIONES_VALIDAS.items():
+        if ext in extensiones:
+            return categoria
+    return None
+
+
+def extraer_metadatos(ruta_archivo: Path, categoria: str) -> dict:
+    """Extrae información básica según el tipo de archivo."""
+    info = {
+        "tamano_bytes": ruta_archivo.stat().st_size,
+        "dimensiones_o_duracion": "",
+    }
+
+    try:
+        if categoria == "imagen":
+            with Image.open(ruta_archivo) as img:
+                w, h = img.size
+                info["dimensiones_o_duracion"] = f"{w}x{h}px ({img.format})"
+        elif categoria in {"audio", "video"}:
+            medio = MutagenFile(ruta_archivo)
+            if medio and getattr(medio, "info", None) and getattr(medio.info, "length", None):
+                segundos = round(medio.info.length, 2)
+                info["dimensiones_o_duracion"] = f"{segundos}s"
+    except Exception as e:
+        info["dimensiones_o_duracion"] = f"error_metadatos: {e}"
+
+    return info
+
+
+def descargar_multimedia(urls: list[str], timeout: int = 15) -> None:
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    filas_csv = []
+
+    for idx, url in enumerate(urls, start=1):
+        try:
+            resp = requests.get(url, headers=HEADERS, stream=True, timeout=timeout)
+            resp.raise_for_status()
+
+            categoria = detectar_categoria(url, resp.headers.get("Content-Type"))
+            if not categoria:
+                print(f"[OMITIDO] No es multimedia válida: {url}")
+                continue
+
+            # Determinar nombre y extensión
+            nombre_original = Path(urlparse(url).path).name
+            ext = Path(nombre_original).suffix.lower()
+            if not ext:
+                ext = mimetypes.guess_extension(
+                    resp.headers.get("Content-Type", "").split(";")[0].strip()
+                ) or ".bin"
+
+            nombre_limpio = f"{idx:03d}_{categoria}{ext}"
+            ruta_destino = MEDIA_DIR / nombre_limpio
+
+            with open(ruta_destino, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+
+            metadatos = extraer_metadatos(ruta_destino, categoria)
+            filas_csv.append({
+                "id": idx,
+                "categoria": categoria,
+                "url_origen": url,
+                "archivo_local": str(ruta_destino),
+                "tamano_bytes": metadatos["tamano_bytes"],
+                "detalle": metadatos["dimensiones_o_duracion"],
+            })
+            print(f"[OK] Descargado ({categoria}): {ruta_destino}")
+
+        except requests.RequestException as e:
+            print(f"[ERROR] Fallo en descarga {url}: {e}")
+
+    # Guardar registro en CSV
+    with open(CSV_PATH, "w", newline="", encoding="utf-8") as f:
+        campos = ["id", "categoria", "url_origen", "archivo_local", "tamano_bytes", "detalle"]
+        writer = csv.DictWriter(f, fieldnames=campos)
+        writer.writeheader()
+        writer.writerows(filas_csv)
+
+    print(f"\nProceso terminado. Metadatos guardados en: {CSV_PATH}")
+
+
+if __name__ == "__main__":
+    urls_ejemplo = [
+        "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3a/Cat03.jpg/640px-Cat03.jpg",
+        # Agrega aquí más URLs de imágenes, audios o videos
+    ]
+    descargar_multimedia(urls_ejemplo)
